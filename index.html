@@ -61,6 +61,14 @@
   .bar-fill{height:100%;border-radius:6px;}
   .bar-row .val{width:56px;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums;}
   .empty{color:var(--muted);font-size:13px;padding:14px 0;}
+  tr.section-row td{background:#f6f7f9;font-weight:700;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);}
+  details.hist{border:1px solid var(--border);border-radius:9px;margin-bottom:8px;background:#fff;}
+  details.hist > summary{cursor:pointer;padding:10px 12px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;font-size:13px;list-style:none;}
+  details.hist > summary::-webkit-details-marker{display:none;}
+  details.hist > summary::before{content:'\25B8';color:var(--muted);width:10px;}
+  details.hist[open] > summary::before{content:'\25BE';}
+  details.hist[open] > summary{border-bottom:1px solid var(--border);}
+  details.hist .hist-body{padding:4px 12px 10px;overflow-x:auto;}
   .two-col{display:grid;grid-template-columns:1.3fr 1fr;gap:20px;}
   @media (max-width:900px){.two-col{grid-template-columns:1fr;}}
   .status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;}
@@ -1168,6 +1176,7 @@ function showToast(text){
 
 function statusBadge(status){
   const s = (status || '').toLowerCase();
+  if (s.startsWith('ineligible')) return `<span class="badge grey">${esc(status)}</span>`;
   if (s.includes('eligible') && s.includes('100')) return `<span class="badge green">${esc(status)}</span>`;
   if (s.includes('eligible')) return `<span class="badge amber">${esc(status)}</span>`;
   if (s.includes('forfeited')) return `<span class="badge red">${esc(status)}</span>`;
@@ -2117,6 +2126,45 @@ function bonusRowsAll(){
 }
 function bonusRowsForDisplay(){ return bonusRowsAll().filter(b => !b.__why); }
 
+// Confirmed errors for one technician in a date range, by classification
+// (the same counting the month-to-date projection uses).
+function confirmedErrorCounts(name, r){
+  const c = { cler: 0, order: 0, crit: 0, warn: 0 }, k0 = nameKey(name);
+  (DATA.Error_Log || []).forEach(e => {
+    if (nameKey(e.Technician_Name) !== k0 || !inRange(parseFlexDate(e.Incident_Date), r)) return;
+    if (e.Confirmation_Status !== CONFIRMED_STATUS) return;
+    const k = e.Error_Classification;
+    if (k === 'Clerical Error') c.cler++; else if (k === 'Rescan / Order Error') c.order++; else if (k === 'Critical Violation') c.crit++; else if (k === 'Disciplinary Warning') c.warn++;
+  });
+  return c;
+}
+
+// Status text for someone in a non-bonus department.
+function ineligibleStatus(dept){ return `Ineligible (${dept})`; }
+function isIneligibleStatus(s){ return /^ineligible/i.test(String(s || '').trim()); }
+
+// Active technicians in a non-bonus department (Operations). They are not
+// on Monthly_Bonus_Summary, so their row is built here: hours and score from
+// Tech_Scores for the bonus month, errors from the Error Log, attendance
+// from the Technicians tab. No bonus value (decided Dec 7).
+function bonusOpsRows(){
+  const { period, r } = bonusPeriodInfo();
+  return (DATA.Technicians || [])
+    .filter(t => t.Name && t.Status === 'Active' && NON_BONUS_DEPTS.includes(techDeptOf(t)))
+    .map(t => {
+      const tot = scoreTotals(t.Name, r), c = confirmedErrorCounts(t.Name, r), dept = techDeptOf(t);
+      const att = (t.Rolling_Attendance_Pct === '' || t.Rolling_Attendance_Pct === null || t.Rolling_Attendance_Pct === undefined || isNaN(parseFloat(t.Rolling_Attendance_Pct)))
+        ? '' : (parseFloat(t.Rolling_Attendance_Pct) * 100).toFixed(2) + '%';
+      return {
+        Technician: t.Name, 'Month/Year': period, 'Clerical Errors': c.cler, 'Order Errors': c.order, 'Critical Violations': c.crit,
+        'Disciplinary Warnings': c.warn, 'Rolling Attendance %': att, 'Final Bonus Status': ineligibleStatus(dept),
+        'Base Bonus Amount': '', 'Adjusted Final Bonus': '',
+        __tech: t, __dept: dept, __why: '', __ops: true, __hours: tot.hours, __score: tot.weighted, __base: 0, __final: 0
+      };
+    })
+    .sort((a, b) => a.__dept.localeCompare(b.__dept) || a.Technician.localeCompare(b.Technician));
+}
+
 // Eligible technicians with no Monthly_Bonus_Summary row — the sheet
 // calculates nothing for them.
 function bonusMissingTechs(){
@@ -2149,7 +2197,7 @@ function renderBonus(){
   const rows = bonusRowsForDisplay();
   const excluded = bonusRowsAll().filter(b => b.__why);
   document.getElementById('bonus-inactive-note').innerHTML =
-    `Active technicians only — inactive and ${NON_BONUS_DEPTS.join(' / ')} staff aren't bonus-eligible.` +
+    `Active technicians only — inactive staff aren't shown. ${NON_BONUS_DEPTS.join(' / ')} staff aren't bonus-eligible: they are listed in their own section under the totals, with no bonus value.` +
     (excluded.length ? ` <span title="${esc(excluded.map(b => `${b.Technician}: ${b.__why}`).join('\n'))}" style="text-decoration:underline dotted;cursor:help;">${excluded.length} row${excluded.length === 1 ? '' : 's'} on the summary not shown</span>.` : '');
 
   // Missing-row warning
@@ -2189,7 +2237,8 @@ function renderBonus(){
   const footer = rows.length ? `<tfoot>
       ${depts.length > 1 ? depts.map(d => `<tr style="color:var(--muted);">
         <td>${esc(d.dept)} subtotal</td><td>${d.n}</td><td>${fmtHours(d.h)}</td>${blank}<td>${fmtMoney(d.base)}</td><td>${fmtMoney(d.fin)}</td></tr>`).join('') : ''}
-      <tr style="font-weight:700;"><td>Total</td><td>${rows.length}</td><td>${fmtHours(tot.h)}</td>${blank}<td>${fmtMoney(tot.base)}</td><td>${fmtMoney(tot.fin)}</td></tr></tfoot>` : '';
+      <tr style="font-weight:700;"><td>Total</td><td>${rows.length}</td><td>${fmtHours(tot.h)}</td>${blank}<td>${fmtMoney(tot.base)}</td><td>${fmtMoney(tot.fin)}</td></tr>
+      ${bonusOpsSectionHtml(bonusOpsRows(), cols.length)}</tfoot>` : '';
   buildSortableTable(document.getElementById('bonus-table'), cols, rows,
     b => `<tr>
       <td>${techLink(b.Technician)}</td>
@@ -2204,6 +2253,29 @@ function renderBonus(){
       <td>${fmtMoney(b['Base Bonus Amount'])}</td>
       <td><b>${fmtMoney(b['Adjusted Final Bonus'])}</b></td>
     </tr>`, { key: 'tech', dir: 1 }, footer);
+}
+
+// The non-bonus (Operations) section under the totals: same columns, no
+// bonus value, status "Ineligible (Operations)", then a subtotal per department.
+function bonusOpsSectionHtml(ops, nCols){
+  if (!ops.length) return '';
+  const blank = '<td></td>'.repeat(6);
+  return `<tr class="section-row"><td colspan="${nCols}">${esc([...new Set(ops.map(b => b.__dept))].join(' / '))} — not bonus-eligible</td></tr>
+    ${ops.map(b => `<tr>
+      <td>${techLink(b.Technician)}</td>
+      <td>${esc(b.__dept)}</td>
+      <td>${fmtHours(b.__hours)}</td>
+      <td>${fmtPct(b.__score)}</td>
+      <td>${esc(b['Clerical Errors'])}</td>
+      <td>${esc(b['Order Errors'])}</td>
+      <td>${esc(b['Critical Violations'])}</td>
+      <td>${esc(b['Rolling Attendance %']) || '—'}</td>
+      <td>${statusBadge(b['Final Bonus Status'])}</td>
+      <td class="muted">—</td>
+      <td class="muted">—</td>
+    </tr>`).join('')}
+    ${bonusDeptTotals(ops).map(d => `<tr style="color:var(--muted);">
+      <td>${esc(d.dept)} subtotal</td><td>${d.n}</td><td>${fmtHours(d.h)}</td>${blank}<td>—</td><td>—</td></tr>`).join('')}`;
 }
 
 // Rows in the order currently shown on screen (respects the sort).
@@ -2235,8 +2307,15 @@ function exportBonusCsv(){
   lines.push([]);
   bonusDeptTotals(rows).forEach(d => lines.push([`${d.dept} subtotal (${d.n})`, d.dept, period, hrs(d.h), '', '', '', '', '', '', '', money(d.base), money(d.fin)]));
   lines.push(['TOTAL', '', period, hrs(h), '', '', '', '', '', '', '', money(base), money(fin)]);
+  const ops = bonusOpsRows();
+  if (ops.length){
+    lines.push([]);
+    ops.forEach(b => lines.push([b.Technician, b.__dept, period, hrs(b.__hours), b.__score === null ? '' : (b.__score * 100).toFixed(1) + '%',
+      b['Clerical Errors'], b['Order Errors'], b['Critical Violations'], b['Disciplinary Warnings'], b['Rolling Attendance %'], b['Final Bonus Status'], '', '']));
+    bonusDeptTotals(ops).forEach(d => lines.push([`${d.dept} subtotal (${d.n})`, d.dept, period, hrs(d.h), '', '', '', '', '', '', '', '', '']));
+  }
   lines.push([]);
-  lines.push([`Active technicians only. Inactive and ${NON_BONUS_DEPTS.join('/')} staff are not bonus-eligible.`]);
+  lines.push([`Active technicians only. ${NON_BONUS_DEPTS.join('/')} staff are listed for reference and are not bonus-eligible (no bonus value).`]);
   const missing = bonusMissingTechs();
   if (missing.length) lines.push([`NOTE: no bonus calculated for ${missing.map(m => m.name).join('; ')} (not on Monthly_Bonus_Summary)`]);
   lines.push([`Generated ${new Date().toLocaleString()} from the Scan Tech Error & Bonus Tracker`]);
@@ -2271,8 +2350,14 @@ function printBonusReport(){
       <td class="n">${esc(b['Clerical Errors'])}</td><td class="n">${esc(b['Order Errors'])}</td><td class="n">${esc(b['Critical Violations'])}</td><td class="n">${esc(b['Rolling Attendance %'])}</td>
       <td>${esc(b['Final Bonus Status'])}</td><td class="n">${fmtMoney(b['Base Bonus Amount'])}</td><td class="n">${fmtMoney(b['Adjusted Final Bonus'])}</td></tr>`).join('')}</tbody>
     <tfoot>${depts.map(d => `<tr class="sub"><td>${esc(d.dept)} subtotal (${d.n})</td><td></td><td class="n">${fmtHours(d.h)}</td>${blank}<td class="n">${fmtMoney(d.base)}</td><td class="n">${fmtMoney(d.fin)}</td></tr>`).join('')}
-      <tr class="total"><td>Total</td><td></td><td class="n">${fmtHours(tot.h)}</td>${blank}<td class="n">${fmtMoney(tot.base)}</td><td class="n">${fmtMoney(tot.fin)}</td></tr></tfoot></table>
-    <div class="note">Active technicians only. Inactive and ${esc(NON_BONUS_DEPTS.join('/'))} staff are not bonus-eligible.</div>
+      <tr class="total"><td>Total</td><td></td><td class="n">${fmtHours(tot.h)}</td>${blank}<td class="n">${fmtMoney(tot.base)}</td><td class="n">${fmtMoney(tot.fin)}</td></tr></tfoot>
+    ${(() => { const ops = bonusOpsRows(); return ops.length ? `<tbody><tr><td colspan="11" style="padding-top:16px;font-weight:700;">${esc([...new Set(ops.map(b => b.__dept))].join(' / '))} — not bonus-eligible</td></tr>
+      ${ops.map(b => `<tr><td>${esc(b.Technician)}</td><td>${esc(b.__dept)}</td><td class="n">${fmtHours(b.__hours)}</td><td class="n">${fmtPct(b.__score)}</td>
+      <td class="n">${esc(b['Clerical Errors'])}</td><td class="n">${esc(b['Order Errors'])}</td><td class="n">${esc(b['Critical Violations'])}</td><td class="n">${esc(b['Rolling Attendance %'])}</td>
+      <td>${esc(b['Final Bonus Status'])}</td><td class="n">—</td><td class="n">—</td></tr>`).join('')}
+      ${bonusDeptTotals(ops).map(d => `<tr style="color:#555;"><td>${esc(d.dept)} subtotal (${d.n})</td><td></td><td class="n">${fmtHours(d.h)}</td>${blank}<td class="n">—</td><td class="n">—</td></tr>`).join('')}</tbody>` : ''; })()}
+    </table>
+    <div class="note">Active technicians only. ${esc(NON_BONUS_DEPTS.join('/'))} staff are listed for reference and are not bonus-eligible.</div>
     ${missing.length ? `<div class="note warn">Not included — no bonus summary row: ${missing.map(m => esc(m.name)).join(', ')}</div>` : ''}
     <script>window.onload=function(){window.print();}<\/script></body></html>`);
   w.document.close();
@@ -2333,24 +2418,77 @@ function renderBonusHistory(){
   btn.textContent = 'Close month…';
   btn.disabled = false;
 
-  // Closed months summary
+  // Closed months: one collapsed line per month, newest first; click a
+  // month to see its frozen rows. The live month above is the only one
+  // shown in full (decided Dec 7).
   const by = {};
   (DATA.Bonus_History || []).forEach(h => {
     const m = String(h['Month/Year']).trim(); if (!m) return;
-    const t = by[m] || (by[m] = { m, n: 0, hours: 0, fin: 0, by: h.Closed_By, at: h.Closed_At });
-    t.n++; t.hours += parseFloat(String(h['Hours Worked']).replace(/,/g, '')) || 0; t.fin += historyMoney(h['Adjusted Final Bonus']);
+    const t = by[m] || (by[m] = { m, n: 0, ops: 0, hours: 0, fin: 0, by: h.Closed_By, at: h.Closed_At, rows: [] });
+    t.rows.push(h);
+    if (isIneligibleStatus(h['Final Bonus Status'])) t.ops++; else { t.n++; t.fin += historyMoney(h['Adjusted Final Bonus']); }
+    t.hours += historyHours(h);
   });
   const months = Object.values(by).sort((a, b) => b.m.localeCompare(a.m));
-  document.getElementById('bonus-history').innerHTML = months.length ? `
-    <table><thead><tr><th>Month</th><th>Technicians</th><th>Hours</th><th>Total Final Bonus</th><th>Closed by</th><th>Closed at</th><th></th></tr></thead><tbody>
-    ${months.map(x => `<tr><td>${esc(x.m)}</td><td>${x.n}</td><td>${fmtHours(x.hours)}</td><td><b>${fmtMoney(x.fin)}</b></td><td>${esc(x.by)}</td><td>${esc(x.at)}</td>
-      <td><button type="button" class="btn-sm" data-history-csv="${esc(x.m)}">⬇ CSV</button></td></tr>`).join('')}
-    </tbody></table>` : '<div class="empty">No months closed yet.</div>';
+  document.getElementById('bonus-history').innerHTML = months.length ? months.map(x => `
+    <details class="hist" data-history-month="${esc(x.m)}"${HISTORY_OPEN.has(x.m) ? ' open' : ''}>
+      <summary><b>${esc(x.m)}</b>
+        <span>${x.n} technician${x.n === 1 ? '' : 's'}${x.ops ? ` <span class="muted">+ ${x.ops} not eligible</span>` : ''}</span>
+        <span>${fmtHours(x.hours)} hrs</span>
+        <span>Total final bonus <b>${fmtMoney(x.fin)}</b></span>
+        <span class="muted">Closed by ${esc(x.by)} on ${esc(x.at)}</span>
+        <span style="flex:1"></span>
+        <button type="button" class="btn-sm" data-history-csv="${esc(x.m)}">⬇ CSV</button>
+      </summary>
+      <div class="hist-body">${historyMonthTableHtml(x.rows)}</div>
+    </details>`).join('') : '<div class="empty">No months closed yet.</div>';
+}
+
+const HISTORY_OPEN = new Set();
+function historyHours(h){ return parseFloat(String(h['Hours Worked']).replace(/,/g, '')) || 0; }
+function historyScore(v){
+  if (v === '' || v === null || v === undefined) return '—';
+  const str = String(v), n = parseFloat(str.replace(/[^0-9.-]/g, ''));
+  if (isNaN(n)) return esc(str);
+  return str.includes('%') ? esc(str) : fmtPct(n);
+}
+
+// One closed month's frozen rows, laid out like the live summary: the
+// bonus rows, a subtotal per department, the total, then anyone saved as
+// not eligible (Operations) with no bonus value.
+function historyMonthTableHtml(all){
+  const byName = (a, b) => String(a.Technician).localeCompare(String(b.Technician));
+  const paid = all.filter(h => !isIneligibleStatus(h['Final Bonus Status'])).sort(byName);
+  const ops = all.filter(h => isIneligibleStatus(h['Final Bonus Status'])).sort(byName);
+  const blank = '<td></td>'.repeat(6);
+  const line = (h, money) => `<tr>
+      <td>${techLink(h.Technician)}</td><td>${esc(h.Department)}</td><td>${fmtHours(historyHours(h))}</td><td>${historyScore(h['Prior Month Score'])}</td>
+      <td>${esc(h['Clerical Errors'])}</td><td>${esc(h['Order Errors'])}</td><td>${esc(h['Critical Violations'])}</td><td>${esc(h['Rolling Attendance %'])}</td>
+      <td>${statusBadge(h['Final Bonus Status'])}</td>
+      ${money ? `<td>${fmtMoney(h['Base Bonus'])}</td><td><b>${fmtMoney(h['Adjusted Final Bonus'])}</b></td>` : '<td class="muted">—</td><td class="muted">—</td>'}</tr>`;
+  const totals = list => {
+    const by = {};
+    list.forEach(h => { const d = String(h.Department || 'Unassigned'); const t = by[d] || (by[d] = { dept: d, n: 0, h: 0, base: 0, fin: 0 });
+      t.n++; t.h += historyHours(h); t.base += historyMoney(h['Base Bonus']); t.fin += historyMoney(h['Adjusted Final Bonus']); });
+    const order = d => { const i = DEPARTMENTS.indexOf(d); return i < 0 ? 99 : i; };
+    return Object.values(by).sort((a, b) => order(a.dept) - order(b.dept) || a.dept.localeCompare(b.dept));
+  };
+  const depts = totals(paid);
+  const tot = depts.reduce((a, d) => ({ h: a.h + d.h, base: a.base + d.base, fin: a.fin + d.fin }), { h: 0, base: 0, fin: 0 });
+  return `<table><thead><tr><th>Technician</th><th>Department</th><th>Hours Worked</th><th>Prior Mo. Score</th><th>Clerical</th><th>Order</th><th>Critical</th><th>Attend.</th><th>Status</th><th>Base Bonus</th><th>Final Bonus</th></tr></thead>
+    <tbody>${paid.map(h => line(h, true)).join('')}</tbody>
+    <tfoot>
+      ${depts.length > 1 ? depts.map(d => `<tr style="color:var(--muted);"><td>${esc(d.dept)} subtotal</td><td>${d.n}</td><td>${fmtHours(d.h)}</td>${blank}<td>${fmtMoney(d.base)}</td><td>${fmtMoney(d.fin)}</td></tr>`).join('') : ''}
+      <tr style="font-weight:700;"><td>Total</td><td>${paid.length}</td><td>${fmtHours(tot.h)}</td>${blank}<td>${fmtMoney(tot.base)}</td><td>${fmtMoney(tot.fin)}</td></tr>
+      ${ops.length ? `<tr class="section-row"><td colspan="11">${esc([...new Set(ops.map(h => String(h.Department)))].join(' / '))} — not bonus-eligible</td></tr>
+        ${ops.map(h => line(h, false)).join('')}
+        ${totals(ops).map(d => `<tr style="color:var(--muted);"><td>${esc(d.dept)} subtotal</td><td>${d.n}</td><td>${fmtHours(d.h)}</td>${blank}<td>—</td><td>—</td></tr>`).join('')}` : ''}
+    </tfoot></table>`;
 }
 
 async function closeBonusMonth(){
   const { period } = bonusPeriodInfo();
-  const rows = bonusRowsInDisplayOrder();
+  const rows = bonusRowsInDisplayOrder().concat(bonusOpsRows());
   if (!period || !rows.length) throw new Error('Nothing to close.');
   // Re-check the sheet itself so two people can't close the same month twice.
   const existing = await sheetsGetValues('Bonus_History!A:A');
@@ -2363,7 +2501,7 @@ async function closeBonusMonth(){
   const values = rows.map(b => [
     "'" + period, safeCellText(b.Technician), b.__dept, Math.round(b.__hours * 100) / 100,
     b.__score === null ? '' : b.__score, num(b['Clerical Errors']), num(b['Order Errors']), num(b['Critical Violations']), num(b['Disciplinary Warnings']),
-    String(b['Rolling Attendance %'] || ''), safeCellText(b['Final Bonus Status']), Math.round(b.__base * 100) / 100, Math.round(b.__final * 100) / 100,
+    String(b['Rolling Attendance %'] || ''), safeCellText(b['Final Bonus Status']), b.__ops ? '' : Math.round(b.__base * 100) / 100, b.__ops ? '' : Math.round(b.__final * 100) / 100,
     safeCellText(who), stamp
   ]);
   await sheetsUpdateValues(`Bonus_History!A${first}:O${first + values.length - 1}`, values);
@@ -2406,8 +2544,14 @@ document.getElementById('bonus-close-btn').addEventListener('click', async e => 
 });
 document.getElementById('bonus-history').addEventListener('click', e => {
   const b = e.target.closest('button[data-history-csv]');
-  if (b) exportHistoryCsv(b.dataset.historyCsv);
+  if (b){ e.preventDefault(); exportHistoryCsv(b.dataset.historyCsv); } // the button sits in the month's header: don't expand it
 });
+// Remember which closed months are open, so a refresh doesn't fold them.
+document.getElementById('bonus-history').addEventListener('toggle', e => {
+  const d = e.target.closest && e.target.closest('details[data-history-month]');
+  if (!d) return;
+  if (d.open) HISTORY_OPEN.add(d.dataset.historyMonth); else HISTORY_OPEN.delete(d.dataset.historyMonth);
+}, true);
 
 // ---------- ATTENDANCE ----------
 function renderAttendance(){
@@ -4276,6 +4420,7 @@ async function addTechnicianToSheet(name, hireDate, status, dept){
     const idx = await techDeptColumnIndex(true);
     await sheetsUpdateValues(`${TAB}!${colLetter(idx)}${row}`, [[dept]]);
   }
+  await sortTechniciansTab();
   return row;
 }
 
@@ -4316,6 +4461,24 @@ async function setTechnicianStatus(name, status){
   const rowNum = await sheetsFindRow('Technicians', 'B', name);
   if (rowNum < 0) throw new Error(`Couldn't find ${name} on the Technicians tab — try Refresh.`);
   await sheetsUpdateValues(`Technicians!F${rowNum}`, [[status]]);
+  await sortTechniciansTab();
+}
+
+// Keeps the Technicians tab in order: Active first, then Inactive, each
+// alphabetical by name (decided Dec 7). Whole rows move, so each row's
+// attendance formulas go with it. Never blocks the change that called it.
+async function sortTechniciansTab(){
+  try {
+    const names = await sheetsGetValues('Technicians!B:B');
+    const last = lastFilledRow(names);
+    if (last < 3) return;
+    const ids = await getSheetIds();
+    if (ids['Technicians'] === undefined) return;
+    await sheetsBatchUpdate([{ sortRange: {
+      range: { sheetId: ids['Technicians'], startRowIndex: 1, endRowIndex: last },
+      sortSpecs: [{ dimensionIndex: 5, sortOrder: 'ASCENDING' }, { dimensionIndex: 1, sortOrder: 'ASCENDING' }]
+    } }]);
+  } catch (err){ console.warn('Technicians tab not sorted', err); }
 }
 
 // ---------- Drive photo upload ----------
